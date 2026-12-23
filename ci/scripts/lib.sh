@@ -14,7 +14,9 @@ is_true() { case "${1:-}" in true|TRUE|True|1|yes) return 0 ;; *) return 1 ;; es
 
 # BNK_REPO_PATH (CI/CD variable) = <host>/<group> of this repository (bnk.git).
 # The deployment repository sits next to it: <BNK_REPO_PATH>/bnk-deployment.
-DEPLOYMENT_REPO="${BNK_REPO_PATH:-}/bnk-deployment"
+BNK_REPO_PATH="${BNK_REPO_PATH:-}"
+BNK_REPO_PATH="${BNK_REPO_PATH//[[:space:]]/}"   # whitespace pasted with the value
+DEPLOYMENT_REPO="${BNK_REPO_PATH}/bnk-deployment"
 
 # On OpenShift the job runs as an arbitrary non-root UID whose HOME is often
 # not writable: keep Helm state in the build directory (outside the

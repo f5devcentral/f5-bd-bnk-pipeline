@@ -446,6 +446,8 @@ clone_external_repository:
   image: alpine/git:latest
   before_script:
     # BNK_REPO_PATH is a CI/CD variable: <host>/<group> where bnk.git lives.
+    # Drop whitespace pasted with the value (a valid path has none).
+    - BNK_REPO_PATH="$(printf '%s' "${BNK_REPO_PATH:-}" | tr -d '[:space:]')"
     - |
       case "${BNK_REPO_PATH:-}" in
         ""|*://*|*/|*.git) ok=false ;;
