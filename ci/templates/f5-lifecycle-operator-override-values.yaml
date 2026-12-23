@@ -1,0 +1,25 @@
+# Source: Prepare the CNE core and install F5 Lifecycle Operator > Create an override values file
+global:
+  imagePullSecrets:
+  - name: far-pull-secret
+
+image:
+  repository: repo.f5.com/images
+  pullPolicy: IfNotPresent
+
+containerPlatform: OCP
+
+sharedDssm: true
+
+# Resources for the f5-lifecycle-operator container.
+resources:
+  limits:
+    cpu: "0.5"
+    memory: "512Mi"
+  requests:
+    cpu: "0.25"
+    memory: "256Mi"
+
+affinity: {}
+
+tolerations: []

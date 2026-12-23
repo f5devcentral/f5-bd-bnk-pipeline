@@ -1,0 +1,530 @@
+# =============================================================================
+# BIG-IP Next for Kubernetes (BNK) 2.4 - Host, self-managed, F5 Lifecycle
+# Operator (FLO) on Red Hat OpenShift.
+#
+# Implements:
+#   https://docs.f5.com/bigip-next-for-kubernetes/2.4.0/install/bnk-host-self-managed-flo/
+#
+# The pipeline turns every installation step into plain Kubernetes YAML and
+# ArgoCD Applications, and commits them to the deployment repository. ArgoCD
+# installs the F5 Lifecycle Operator Helm chart from the registry and applies
+# the YAML in the documented order (sync waves): no scripts and no manual steps
+# after the one-time ArgoCD bootstrap.
+#
+# Requires GitLab 17.11+ (pipeline-level spec:inputs).
+#
+# Assumptions:
+#   - OpenShift's bundled cert-manager (cert-manager Operator for Red Hat
+#     OpenShift) is already installed; it is not downloaded or installed here.
+#   - OpenShift GitOps (ArgoCD) watches the deployment repository, and the TMM
+#     nodes are labeled app=f5-tmm outside this pipeline.
+#   - Licensing is connected (the cluster reaches F5's licensing server).
+#
+# CI/CD variables (Settings > CI/CD > Variables). Credentials are masked and
+# never files in git:
+#   BNK_REPO_PATH          Required, not secret. Where this repository (bnk.git)
+#                          lives, as <host>/<group> without https:// and without
+#                          /bnk.git, e.g. gitlab.example.com/my-group. The
+#                          pipeline clones https://<BNK_REPO_PATH>/bnk.git and
+#                          publishes to https://<BNK_REPO_PATH>/bnk-deployment.git.
+#   F5_FAR_AUTH_KEY        Required with F5 Artifact Registry. f5-far-auth-key.tgz
+#                          downloaded from MyF5, encoded in Base64
+#                          (base64 -i f5-far-auth-key.tgz), or the contents of
+#                          the cne_pull_64.json inside it.
+#   F5_LICENSE_KEY         Required. License key (JWT) downloaded from MyF5: the
+#                          contents of the .jwt file.
+#   GIT_USERNAME / GIT_PASSWORD
+#                          Clone this repository and push to the deployment
+#                          repository.
+#   PRIVATE_REGISTRY_USERNAME / PRIVATE_REGISTRY_PASSWORD
+#                          Only with a private artifact registry.
+#   PRIVATE_REGISTRY_PULL_SECRET_MANIFEST
+#                          Optional. Pull-secret manifest provided by the private
+#                          registry. If unset it is generated from the
+#                          username/password above.
+# =============================================================================
+
+spec:
+  inputs:
+# ---------------------------------------------------------------- release
+    cne_release_manifest_version:
+      description: "CNE_RELEASE_MANIFEST_VERSION - F5 BIG-IP Cloud-Native Edition release (also .spec.manifestVersion of the CNEInstance)."
+      default: "2.4.0"
+      regex: '^[0-9]+\.[0-9]+\.[0-9]+.*$'
+    cne_repo:
+      description: "CNE_REPO - where the CNE charts/images are pulled from. repo.f5.com = F5 Artifact Registry (uses the F5_FAR_AUTH_KEY variable). Any other value = your private artifact registry, e.g. registry.example.com/f5-big-ip-cne, which must already hold them (see the private_registry_* inputs and PRIVATE_REGISTRY_* variables)."
+      default: "repo.f5.com"
+    release_manifest_chart:
+      description: "CNE_CHART - name of the release-manifest chart."
+      default: "f5-bigip-k8s-manifest"
+
+# ------------------------------------------------ private artifact registry
+    private_registry_requires_auth:
+      description: "(Private registry only) The private artifact registry requires authentication. If false, imagePullSecrets is set to []."
+      type: boolean
+      default: true
+    private_registry_pull_secret_name:
+      description: "(Private registry only) Name of the private registry pull secret (must not be far-pull-secret)."
+      default: "private-registry-pull-secret"
+      regex: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+    private_registry_tls_verify:
+      description: "(Private registry only) Verify the TLS certificate of the private registry."
+      type: boolean
+      default: true
+    image_pull_policy:
+      description: "Image pull policy used by FLO and the CNE instance."
+      default: "IfNotPresent"
+      options: ["IfNotPresent", "Always", "Never"]
+
+# ------------------------------------------- cert-manager (OpenShift bundled)
+    cert_manager_namespace:
+      description: "Namespace of the cert-manager operand of the cert-manager Operator for Red Hat OpenShift (its cluster resource namespace: the CA Certificate of the cluster issuer is created here)."
+      default: "cert-manager"
+      regex: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+    create_cluster_issuer:
+      description: "Generate f5-cne-cluster-issuer.yaml (self-signed CA cluster issuer). Set false to use an existing cluster issuer."
+      type: boolean
+      default: true
+    cluster_issuer_name:
+      description: "Cluster issuer that signs CNE-core/CNE-instance internal certificates (.spec.issuerRef.name in otel-certs.yaml and .spec.certificate.clusterIssuer)."
+      default: "f5-cne-internal-ca"
+      regex: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+
+# -------------------------------------------------- F5 Lifecycle Operator
+    flo_shared_dssm:
+      description: "FLO override value sharedDssm."
+      type: boolean
+      default: true
+    flo_cpu_limit:
+      description: "FLO container resources.limits.cpu."
+      default: "0.5"
+    flo_memory_limit:
+      description: "FLO container resources.limits.memory."
+      default: "512Mi"
+    flo_cpu_request:
+      description: "FLO container resources.requests.cpu."
+      default: "0.25"
+    flo_memory_request:
+      description: "FLO container resources.requests.memory."
+      default: "256Mi"
+
+# ------------------------------------------------------------ CNE instance
+    cne_instance_namespace:
+      description: "CNE_INSTANCE_NAMESPACE - namespace of the CNE instance (e.g. f5-bnk-instance for daemon-set mode, f5-bnk-instance-app1 for deployment mode)."
+      default: "f5-bnk-instance"
+      regex: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+    cne_instance_name:
+      description: "CNEInstance .metadata.name."
+      default: "f5-bnk-instance"
+      regex: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+    tmm_mode:
+      description: "TMM workload type. daemonset = daemon-set (whole-cluster) mode (.spec.wholeCluster=true, forces gatewayAPI=true); deployment = deployment mode."
+      default: "daemonset"
+      options: ["deployment", "daemonset"]
+    gateway_api:
+      description: ".spec.product.gatewayAPI - configure the instance with Gateway API (true) or the legacy service-proxy CRDs (false). Forced to true in daemon-set mode."
+      type: boolean
+      default: false
+    watch_namespaces:
+      description: "(Deployment mode only) Comma-separated tenant namespaces served by this instance (.spec.watchNamespaces)."
+      default: "app1"
+      regex: '^$|^(All|[a-z][a-z0-9-]{0,62})( *, *(All|[a-z][a-z0-9-]{0,62}))*$'
+    tmm_replicas:
+      description: "(Deployment mode only) Number of TMM replicas (.spec.tmmReplicas)."
+      type: number
+      default: 1
+    restrict_tmm_to_labeled_nodes:
+      description: "(Deployment mode only) Keep .spec.placement.dataPlane.nodeSelector app=f5-tmm so TMM only runs on labeled nodes."
+      type: boolean
+      default: true
+    deployment_size:
+      description: ".spec.deploymentSize"
+      default: "Small"
+      options: ["Tiny", "Small", "Medium", "Large", "Max"]
+    storage_class_name:
+      description: "REQUIRED. <STORAGE_CLASS_NAME> - storage class supporting ReadWriteMany (RWX) and simultaneous mounting across nodes (.spec.storageClassName)."
+      default: "nfs-storage"
+      regex: '^$|^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+    telemetry_logging_enabled:
+      description: ".spec.telemetry.loggingSubsystem.enabled"
+      type: boolean
+      default: true
+    telemetry_metrics_enabled:
+      description: ".spec.telemetry.metricSubsystem.enabled"
+      type: boolean
+      default: true
+    dynamic_routing_enabled:
+      description: ".spec.dynamicRouting.enabled"
+      type: boolean
+      default: true
+    firewall_acl_enabled:
+      description: ".spec.firewallACL.enabled (AFM)"
+      type: boolean
+      default: true
+    core_collection_enabled:
+      description: ".spec.coreCollection.enabled (core dump files)"
+      type: boolean
+      default: true
+    env_discovery_enabled:
+      description: ".spec.advanced.envDiscovery.enabled"
+      type: boolean
+      default: false
+    env_discovery_stop_on_fail:
+      description: ".spec.advanced.envDiscovery.stopOnFail"
+      type: boolean
+      default: true
+    env_discovery_run_after_success:
+      description: ".spec.advanced.envDiscovery.runAfterSuccess"
+      type: boolean
+      default: false
+    tmm_default_mtu:
+      description: "TMM_DEFAULT_MTU for the CNE controller and TMM."
+      default: "1500"
+      regex: '^[0-9]+$'
+    zebos_state:
+      description: "ZEBOS_STATE TMM environment variable."
+      default: "legacy"
+    demo_mode:
+      description: ".spec.advanced.demoMode.enabled (forces deployment size Tiny)."
+      type: boolean
+      default: false
+    maintenance_mode:
+      description: ".spec.advanced.maintenanceMode.enabled. WARNING: true before installation prevents any component from being installed."
+      type: boolean
+      default: false
+    tmm_extra_env:
+      description: "Additional TMM env vars for .spec.advanced.tmm.env, as NAME=value pairs separated by ';' (e.g. TMM_ENFORCE_SINGLE_NUMA_NODE=true)."
+      default: ""
+      regex: '^$|^[A-Za-z_][A-Za-z0-9_]*=[^;]*(;[A-Za-z_][A-Za-z0-9_]*=[^;]*)*$'
+
+# -------------------------------------------------------- HashiCorp Vault
+    use_vault_secrets:
+      description: "Keep the secrets (registry pull secret, CWC certificates, ArgoCD Helm registry credentials) in HashiCorp Vault instead of in the deployment repository. The pipeline writes them to Vault (KV v2) and the repository gets VaultStaticSecret resources, synced by the Vault Secrets Operator."
+      type: boolean
+      default: false
+    vault_addr:
+      description: "(Vault only - pipeline) Vault address the pipeline writes to, e.g. https://vault.example.com:8200. The default is the in-cluster Service, reachable when the runner pods run on the same OpenShift cluster."
+      default: "http://vault.openshift-operators.svc.cluster.local:8200"
+      regex: '^$|^https?://[^ ]+$'
+    vault_namespace:
+      description: "(Vault only - pipeline and cluster) Vault Enterprise/HCP namespace (e.g. admin). Empty = none."
+      default: ""
+      regex: '^$|^[A-Za-z0-9_/-]+$'
+    vault_jwt_auth_path:
+      description: "(Vault only - pipeline) Mount path of the Vault JWT auth method that trusts this GitLab instance (pipeline login)."
+      default: "jwt"
+      regex: '^[A-Za-z0-9_/-]+$'
+    vault_jwt_role:
+      description: "(Vault only - pipeline) Vault JWT role the pipeline logs in with. Its policy needs read, create and update on <vault_kv_mount>/data/<vault_kv_path>/*."
+      default: "bnk-pipeline"
+      regex: '^[A-Za-z0-9_.-]+$'
+    vault_jwt_audience:
+      description: "(Vault only - pipeline) Audience (aud) of the GitLab ID token; must match bound_audiences of vault_jwt_role."
+      default: "vault"
+    vault_kv_mount:
+      description: "(Vault only - pipeline and cluster) Mount path of the KV v2 secrets engine."
+      default: "secret"
+      regex: '^[A-Za-z0-9_/-]+$'
+    vault_kv_path:
+      description: "(Vault only - pipeline and cluster) Path under vault_kv_mount for this cluster's BNK secrets (use one path per cluster)."
+      default: "bnk"
+      regex: '^[A-Za-z0-9_./-]+$'
+    vault_auth_ref:
+      description: "(Vault only - cluster) VaultAuth used by the VaultStaticSecrets, as <namespace>/<name>. Its allowedNamespaces must include f5-cne-core, the CNE-instance namespaces and the ArgoCD namespace."
+      default: "openshift-operators/vault-auth"
+      regex: '^([a-z0-9]([-a-z0-9]*[a-z0-9])?/)?[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+    vault_service_account:
+      description: "(Vault only - cluster) spec.kubernetes.serviceAccount of that VaultAuth. It must exist in every namespace with a VaultStaticSecret: if it is not 'default', the pipeline creates it there."
+      default: "vault-secrets-operator-controller-manager"
+      regex: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+    vault_refresh_after:
+      description: "(Vault only - cluster) How often the Vault Secrets Operator re-reads the secrets from Vault (refreshAfter)."
+      default: "1h"
+      regex: '^[0-9]+(s|m|h)$'
+
+# ---------------------------------------------- MULTUS network attachments
+    network_mode:
+      description: "macvlan = macvlan NetworkAttachmentDefinitions generated by the pipeline (default); sriov = SR-IOV Network Operator (SriovNetworkNodePolicy + SriovNetwork)."
+      default: "macvlan"
+      options: ["macvlan", "sriov"]
+    cluster_facing_network_name:
+      description: "Name of the cluster-facing SriovNetwork/NetworkAttachmentDefinition. Empty = <cne_instance_namespace>-cluster-facing (sriov) or cluster-facing (macvlan)."
+      default: "int"
+      regex: '^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+    external_facing_network_name:
+      description: "Name of the external-facing SriovNetwork/NetworkAttachmentDefinition. Empty = <cne_instance_namespace>-external-facing (sriov) or external-facing (macvlan)."
+      default: "ext"
+      regex: '^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+    create_sriov_node_policies:
+      description: "(SR-IOV only) Generate the SriovNetworkNodePolicy resources. Set false if they already exist."
+      type: boolean
+      default: true
+    sriov_node_selector:
+      description: "(SR-IOV only) Node label key=value applied to all nodes where SR-IOV is enabled (SriovNetworkNodePolicy .spec.nodeSelector)."
+      default: "sriov=true"
+      regex: '^[A-Za-z0-9./_-]+=[A-Za-z0-9._-]*$'
+    sriov_nic_vendor:
+      description: "(SR-IOV only) nicSelector.vendor (e.g. 15b3 Mellanox, 8086 Intel, 14e4 Broadcom)."
+      default: "8086"
+      regex: '^[0-9a-fA-F]{4}$'
+    sriov_nic_device_id:
+      description: "(SR-IOV only) nicSelector.deviceID."
+      default: "1581"
+      regex: '^[0-9a-fA-F]{4}$'
+    sriov_num_vfs:
+      description: "(SR-IOV only) numVfs per PF."
+      type: number
+      default: 16
+    sriov_priority:
+      description: "(SR-IOV only) SriovNetworkNodePolicy priority."
+      type: number
+      default: 99
+    sriov_device_type:
+      description: "(SR-IOV only) SriovNetworkNodePolicy deviceType."
+      default: "vfio-pci"
+      options: ["netdevice", "vfio-pci"]
+    sriov_is_rdma:
+      description: "(SR-IOV only) SriovNetworkNodePolicy isRdma."
+      type: boolean
+      default: false
+    sriov_cluster_facing_pf:
+      description: "(SR-IOV only) PF interface name for the cluster-facing network (nicSelector.pfNames)."
+      default: "eno2#0-7"
+      regex: '^[A-Za-z0-9._#-]+$'
+    sriov_cluster_facing_resource:
+      description: "(SR-IOV only) resourceName for the cluster-facing network (underscores; also OPENSHIFT_VFIO_RESOURCE_1)."
+      default: "bnk_int"
+      regex: '^[A-Za-z0-9_]+$'
+    sriov_external_facing_pf:
+      description: "(SR-IOV only) PF interface name for the external-facing network (nicSelector.pfNames)."
+      default: "eno2#8-15"
+      regex: '^[A-Za-z0-9._#-]+$'
+    sriov_external_facing_resource:
+      description: "(SR-IOV only) resourceName for the external-facing network (underscores; also OPENSHIFT_VFIO_RESOURCE_2)."
+      default: "bnk_ext"
+      regex: '^[A-Za-z0-9_]+$'
+    macvlan_cluster_facing_master:
+      description: "(macvlan only) Host interface (master) of the cluster-facing network."
+      default: "eno2"
+      regex: '^[A-Za-z0-9._-]+$'
+    macvlan_external_facing_master:
+      description: "(macvlan only) Host interface (master) of the external-facing network."
+      default: "eno2"
+      regex: '^[A-Za-z0-9._-]+$'
+    macvlan_mode:
+      description: "(macvlan only) macvlan mode."
+      default: "bridge"
+      options: ["bridge", "private", "vepa", "passthru"]
+
+# --------------------------------------------------------------- pipeline
+    ci_image:
+      description: "Job image, run as non-root on OpenShift. Needs bash, helm, yq (Mike Farah), jq, curl, tar and openssl; on Alpine images missing ones are installed rootless from the Alpine repositories."
+      default: "alpine/k8s:1.30.2"
+    artifacts_expire_in:
+      description: "Retention of the generated artifacts (they contain secrets)."
+      default: "1 week"
+
+# ------------------------------------------------------ deployment repository
+    publish_to_deployment_repo:
+      description: "Commit the generated GitOps tree to the deployment repository https://<BNK_REPO_PATH>/bnk-deployment.git (core/, instances/<cne_instance_namespace>/, argocd/). The project must exist, be private (the files contain secrets) and be writable by GIT_USERNAME / GIT_PASSWORD. It is also the repoURL of the generated ArgoCD Applications."
+      type: boolean
+      default: true
+    deployment_branch:
+      description: "Branch of the deployment repository the files are committed to (created if missing) and ArgoCD deploys (targetRevision)."
+      default: "main"
+      regex: '^[A-Za-z0-9._/-]+$'
+    rotate_cwc_certificates:
+      description: "Replace the CWC API certificates already in the deployment repository with newly generated ones. By default they are kept, so the cluster's CWC credentials are not rotated on every run."
+      type: boolean
+      default: false
+
+# ----------------------------------------------------------------- ArgoCD
+    argocd_namespace:
+      description: "Namespace of the ArgoCD instance (metadata.namespace of the generated Applications). openshift-gitops for the default OpenShift GitOps instance."
+      default: "openshift-gitops"
+      regex: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+    argocd_project:
+      description: "ArgoCD project of the generated Applications."
+      default: "default"
+      regex: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+
+---
+stages:
+  - clone-stage
+  - validate
+  - download
+  - generate
+  - publish
+
+variables:
+  GIT_SSL_CAINFO: "/etc/gitlab-runner/certs/tls.crt"  
+  # Prevent GitLab Runner from hanging on automatic get_sources checkout;
+  # we perform the authenticated clone explicitly in clone_external_repository.
+  GIT_STRATEGY: none
+
+  # Mapping of pipeline inputs -> environment variables used by ci/scripts/*.sh
+  CNE_RELEASE_MANIFEST_VERSION: "$[[ inputs.cne_release_manifest_version ]]"
+  CNE_REPO: "$[[ inputs.cne_repo ]]"
+  CNE_CHART: "$[[ inputs.release_manifest_chart ]]"
+  PRIVATE_REGISTRY_REQUIRES_AUTH: "$[[ inputs.private_registry_requires_auth ]]"
+  PRIVATE_REGISTRY_PULL_SECRET_NAME: "$[[ inputs.private_registry_pull_secret_name ]]"
+  PRIVATE_REGISTRY_TLS_VERIFY: "$[[ inputs.private_registry_tls_verify ]]"
+  IMAGE_PULL_POLICY: "$[[ inputs.image_pull_policy ]]"
+  CERT_MANAGER_NAMESPACE: "$[[ inputs.cert_manager_namespace ]]"
+  CREATE_CLUSTER_ISSUER: "$[[ inputs.create_cluster_issuer ]]"
+  CLUSTER_ISSUER_NAME: "$[[ inputs.cluster_issuer_name ]]"
+  FLO_SHARED_DSSM: "$[[ inputs.flo_shared_dssm ]]"
+  FLO_CPU_LIMIT: "$[[ inputs.flo_cpu_limit ]]"
+  FLO_MEMORY_LIMIT: "$[[ inputs.flo_memory_limit ]]"
+  FLO_CPU_REQUEST: "$[[ inputs.flo_cpu_request ]]"
+  FLO_MEMORY_REQUEST: "$[[ inputs.flo_memory_request ]]"
+  CNE_INSTANCE_NAMESPACE: "$[[ inputs.cne_instance_namespace ]]"
+  CNE_INSTANCE_NAME: "$[[ inputs.cne_instance_name ]]"
+  TMM_MODE: "$[[ inputs.tmm_mode ]]"
+  GATEWAY_API: "$[[ inputs.gateway_api ]]"
+  WATCH_NAMESPACES: "$[[ inputs.watch_namespaces ]]"
+  TMM_REPLICAS: "$[[ inputs.tmm_replicas ]]"
+  RESTRICT_TMM_TO_LABELED_NODES: "$[[ inputs.restrict_tmm_to_labeled_nodes ]]"
+  DEPLOYMENT_SIZE: "$[[ inputs.deployment_size ]]"
+  STORAGE_CLASS_NAME: "$[[ inputs.storage_class_name ]]"
+  TELEMETRY_LOGGING_ENABLED: "$[[ inputs.telemetry_logging_enabled ]]"
+  TELEMETRY_METRICS_ENABLED: "$[[ inputs.telemetry_metrics_enabled ]]"
+  DYNAMIC_ROUTING_ENABLED: "$[[ inputs.dynamic_routing_enabled ]]"
+  FIREWALL_ACL_ENABLED: "$[[ inputs.firewall_acl_enabled ]]"
+  CORE_COLLECTION_ENABLED: "$[[ inputs.core_collection_enabled ]]"
+  ENV_DISCOVERY_ENABLED: "$[[ inputs.env_discovery_enabled ]]"
+  ENV_DISCOVERY_STOP_ON_FAIL: "$[[ inputs.env_discovery_stop_on_fail ]]"
+  ENV_DISCOVERY_RUN_AFTER_SUCCESS: "$[[ inputs.env_discovery_run_after_success ]]"
+  TMM_DEFAULT_MTU: "$[[ inputs.tmm_default_mtu ]]"
+  ZEBOS_STATE: "$[[ inputs.zebos_state ]]"
+  DEMO_MODE: "$[[ inputs.demo_mode ]]"
+  MAINTENANCE_MODE: "$[[ inputs.maintenance_mode ]]"
+  TMM_EXTRA_ENV: "$[[ inputs.tmm_extra_env ]]"
+  NETWORK_MODE: "$[[ inputs.network_mode ]]"
+  CLUSTER_FACING_NETWORK_NAME: "$[[ inputs.cluster_facing_network_name ]]"
+  EXTERNAL_FACING_NETWORK_NAME: "$[[ inputs.external_facing_network_name ]]"
+  CREATE_SRIOV_NODE_POLICIES: "$[[ inputs.create_sriov_node_policies ]]"
+  SRIOV_NODE_SELECTOR: "$[[ inputs.sriov_node_selector ]]"
+  SRIOV_NIC_VENDOR: "$[[ inputs.sriov_nic_vendor ]]"
+  SRIOV_NIC_DEVICE_ID: "$[[ inputs.sriov_nic_device_id ]]"
+  SRIOV_NUM_VFS: "$[[ inputs.sriov_num_vfs ]]"
+  SRIOV_PRIORITY: "$[[ inputs.sriov_priority ]]"
+  SRIOV_DEVICE_TYPE: "$[[ inputs.sriov_device_type ]]"
+  SRIOV_IS_RDMA: "$[[ inputs.sriov_is_rdma ]]"
+  SRIOV_CLUSTER_FACING_PF: "$[[ inputs.sriov_cluster_facing_pf ]]"
+  SRIOV_CLUSTER_FACING_RESOURCE: "$[[ inputs.sriov_cluster_facing_resource ]]"
+  SRIOV_EXTERNAL_FACING_PF: "$[[ inputs.sriov_external_facing_pf ]]"
+  SRIOV_EXTERNAL_FACING_RESOURCE: "$[[ inputs.sriov_external_facing_resource ]]"
+  MACVLAN_CLUSTER_FACING_MASTER: "$[[ inputs.macvlan_cluster_facing_master ]]"
+  MACVLAN_EXTERNAL_FACING_MASTER: "$[[ inputs.macvlan_external_facing_master ]]"
+  MACVLAN_MODE: "$[[ inputs.macvlan_mode ]]"
+  # Layout of the artifacts (mirrors the directories used in the F5 docs)
+  CNE_DIR: "f5-big-ip-cne"
+  PUBLISH_TO_DEPLOYMENT_REPO: "$[[ inputs.publish_to_deployment_repo ]]"
+  DEPLOYMENT_BRANCH: "$[[ inputs.deployment_branch ]]"
+  ROTATE_CWC_CERTIFICATES: "$[[ inputs.rotate_cwc_certificates ]]"
+  ARGOCD_NAMESPACE: "$[[ inputs.argocd_namespace ]]"
+  ARGOCD_PROJECT: "$[[ inputs.argocd_project ]]"
+  USE_VAULT_SECRETS: "$[[ inputs.use_vault_secrets ]]"
+  VAULT_ADDR: "$[[ inputs.vault_addr ]]"
+  VAULT_NAMESPACE: "$[[ inputs.vault_namespace ]]"
+  VAULT_JWT_AUTH_PATH: "$[[ inputs.vault_jwt_auth_path ]]"
+  VAULT_JWT_ROLE: "$[[ inputs.vault_jwt_role ]]"
+  VAULT_KV_MOUNT: "$[[ inputs.vault_kv_mount ]]"
+  VAULT_KV_PATH: "$[[ inputs.vault_kv_path ]]"
+  VAULT_AUTH_REF: "$[[ inputs.vault_auth_ref ]]"
+  VAULT_SERVICE_ACCOUNT: "$[[ inputs.vault_service_account ]]"
+  VAULT_REFRESH_AFTER: "$[[ inputs.vault_refresh_after ]]"
+
+default:
+  image: "$[[ inputs.ci_image ]]"
+  # NOTE: No 'apk add' here: OpenShift runs jobs as a non-root UID. Tools missing from the
+  # image are installed rootless by ensure_tools (ci/scripts/lib.sh).
+
+clone_external_repository:
+  stage: clone-stage
+  image: alpine/git:latest
+  before_script:
+    # BNK_REPO_PATH is a CI/CD variable: <host>/<group> where bnk.git lives.
+    - |
+      case "${BNK_REPO_PATH:-}" in
+        ""|*://*|*/|*.git) ok=false ;;
+        */*) ok=true ;;
+        *) ok=false ;;
+      esac
+      if [ "$ok" != true ]; then
+        echo "ERROR: set the BNK_REPO_PATH CI/CD variable (Settings > CI/CD > Variables) to <host>/<group> where bnk.git lives, without https:// and without /bnk.git, e.g. gitlab.example.com/my-group"
+        exit 1
+      fi
+    - BNK_REPO_HOST="${BNK_REPO_PATH%%/*}"; BNK_REPO_HOST="${BNK_REPO_HOST%%:*}"
+    - nslookup "$BNK_REPO_HOST" || echo "DNS resolution failed!"
+  script:
+    - echo "Executing securely on Red Hat OpenShift under UID $(id -u)"
+    - echo "Cloning https://${BNK_REPO_PATH}/bnk.git"
+    # Clone contents directly into the current workspace directory (.)
+    - git clone "https://${GIT_USERNAME}:${GIT_PASSWORD}@${BNK_REPO_PATH}/bnk.git" .
+    - git status
+  artifacts:
+    name: "bnk-repo-source-$CI_COMMIT_SHORT_SHA"
+    access: developer
+    expire_in: 2 hours
+    paths:
+      - ./
+
+validate-inputs:
+  stage: validate
+  needs:
+    - job: clone_external_repository
+      artifacts: true
+  script:
+    - bash ci/scripts/validate.sh
+
+download:
+  stage: download
+  needs:
+    - job: clone_external_repository
+      artifacts: true
+    - job: validate-inputs
+      artifacts: false
+  script:
+    - bash ci/scripts/download.sh
+  artifacts:
+    name: "bnk-downloads-$CNE_RELEASE_MANIFEST_VERSION"
+    access: developer
+    expire_in: "$[[ inputs.artifacts_expire_in ]]"
+    paths:
+      - $CNE_DIR/
+
+generate-manifests:
+  stage: generate
+  needs:
+    - job: clone_external_repository
+      artifacts: true
+    - job: download
+      artifacts: true
+  script:
+    - bash ci/scripts/generate.sh
+  artifacts:
+    name: "bnk-gitops-$CNE_RELEASE_MANIFEST_VERSION-$CNE_INSTANCE_NAMESPACE"
+    access: developer   # artifacts contain pull secrets, the license JWT and CWC keys
+    expire_in: "$[[ inputs.artifacts_expire_in ]]"
+    paths:
+      - $CNE_DIR/gitops/
+      - $CNE_DIR/vault/   # use_vault_secrets only: values the publish job writes to Vault
+
+publish-to-deployment-repo:
+  stage: publish
+  needs:
+    - job: clone_external_repository
+      artifacts: true
+    - job: generate-manifests
+      artifacts: true
+  rules:
+    - if: $PUBLISH_TO_DEPLOYMENT_REPO == "true"
+  resource_group: deployment-repo   # one push at a time
+  # use_vault_secrets: short-lived GitLab token for the Vault JWT login.
+  id_tokens:
+    VAULT_ID_TOKEN:
+      aud: "$[[ inputs.vault_jwt_audience ]]"
+  script:
+    - bash ci/scripts/publish.sh

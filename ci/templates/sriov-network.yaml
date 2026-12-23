@@ -1,0 +1,12 @@
+# Source: Install a CNE instance using F5 Lifecycle Operator > Example SriovNetwork manifests
+apiVersion: sriovnetwork.openshift.io/v1
+kind: SriovNetwork
+metadata:
+  name: f5-bnk-instance-app1-cluster-facing
+  namespace: openshift-sriov-network-operator
+spec:
+  capabilities: '{"mac": true, "ips": true}'
+  networkNamespace: f5-bnk-instance-app1
+  resourceName: mlnx_cx5_ens3f0np0
+  spoofChk: "off"
+  trust: "on"

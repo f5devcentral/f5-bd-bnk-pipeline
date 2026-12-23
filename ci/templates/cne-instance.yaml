@@ -1,0 +1,67 @@
+# Source: Install a CNE instance using F5 Lifecycle Operator > Create a manifest for the CNE-instance workloads
+apiVersion: k8s.f5.com/v1
+kind: CNEInstance
+metadata:
+  name: f5-bnk-instance
+spec:
+  product:
+    gatewayAPI: false
+    type: BNK
+  manifestVersion: <RELEASE_MANIFEST_VERSION>
+  wholeCluster: false
+  watchNamespaces:
+  - app1
+  dpu:
+    enabled: false
+  telemetry:
+    loggingSubsystem:
+      enabled: true
+    metricSubsystem:
+      enabled: true
+  certificate:
+    clusterIssuer: f5-cne-internal-ca
+  deploymentSize: Large
+  registry:
+    uri: repo.f5.com
+    imagePullSecrets:
+    - name: far-pull-secret
+    imagePullPolicy: IfNotPresent
+  networkAttachments:
+  - f5-bnk-instance-app1-cluster-facing
+  - f5-bnk-instance-app1-external-facing
+  storageClassName: <STORAGE_CLASS_NAME>
+  dynamicRouting:
+    enabled: true
+  # AFM
+  firewallACL:
+    enabled: true
+  # Core dump files
+  coreCollection:
+    enabled: true
+  placement:
+    dataPlane:
+      nodeSelector:
+        app: f5-tmm
+  advanced:
+    envDiscovery:
+      enabled: false
+      stopOnFail: true
+      runAfterSuccess: false
+    cneController:
+      env:
+      - name: TMM_DEFAULT_MTU
+        value: "1500"
+    demoMode:
+      enabled: false
+    maintenanceMode:
+      enabled: false
+    tmm:
+      env:
+      - name: OPENSHIFT_VFIO_RESOURCE_1
+        value: "mlnx_cx5_ens3f0np0"
+      - name: OPENSHIFT_VFIO_RESOURCE_2
+        value: "mlnx_cx5_ens3f1np1"
+      - name: TMM_DEFAULT_MTU
+        value: "1500"
+      - name: ZEBOS_STATE
+        value: legacy

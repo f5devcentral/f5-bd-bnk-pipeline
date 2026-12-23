@@ -1,0 +1,8 @@
+# Source: License your cluster > Create a manifest for the cluster license
+apiVersion: k8s.f5net.com/v1
+kind: License
+metadata:
+  name: f5-cne-cluster-license
+spec:
+  operationMode: "connected"
+  jwt: "<LICENSE_KEY>"

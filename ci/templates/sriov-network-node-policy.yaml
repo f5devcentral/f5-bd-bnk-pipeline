@@ -1,0 +1,20 @@
+# Source: Install a CNE instance using F5 Lifecycle Operator > Example SriovNetworkNodePolicy manifests
+apiVersion: sriovnetwork.openshift.io/v1
+kind: SriovNetworkNodePolicy
+metadata:
+  name: mlnx-cx5-ens3f0np0
+  namespace: openshift-sriov-network-operator
+spec:
+  deviceType: netdevice
+  isRdma: false
+  linkType: eth
+  nicSelector:
+    deviceID: "1017"
+    pfNames:
+    - ens3f0np0
+    vendor: 15b3
+  nodeSelector:
+    sriov: "true"
+  numVfs: 32
+  priority: 99
+  resourceName: mlnx_cx5_ens3f0np0
